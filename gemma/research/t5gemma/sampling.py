@@ -46,6 +46,192 @@ SamplingMethod = text.SamplingMethod
 Greedy = text.Greedy
 RandomSampling = text.RandomSampling
 
+import dataclasses
+from typing import Any, Mapping
+
+
+# -----------------------------------------------------------------------------
+# CacheReport
+# -----------------------------------------------------------------------------
+# This is a *pure data container* used for debugging / inspection.
+# It contains metadata about:
+#   • the input batch
+#   • cache allocation sizes
+#   • approximate memory footprint
+#   • sharding configuration
+#
+# IMPORTANT:
+#   This class does NOT inspect or modify the cache.
+#   It simply stores structured information produced elsewhere.
+# -----------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class CacheReport:
+  # Number of prompts in this batch.
+  batch_size: int
+
+  # Shape of tokenized input (e.g. (batch, seq_len)).
+  input_tokens_shape: tuple[int, ...]
+
+  # Maximum input length used to pre-allocate KV cache memory.
+  max_input_length: int
+
+  # Maximum generation length used to pre-allocate generation cache memory.
+  max_output_length: int
+
+  # Data type of the cache tensors (e.g. float32, bfloat16).
+  # Useful for estimating memory.
+  dtype: str
+
+  # Type name of the cache object (often a dict or custom structure).
+  cache_type: str
+
+  # Flattened mapping of tensor names → shapes.
+  # Example:
+  #   {"layer_0.k": (1, 16, 1024, 64), ...}
+  cache_shapes: Mapping[str, tuple[int, ...]]
+
+  # Approximate memory usage in bytes.
+  # Computed as sum(size × dtype.itemsize) across leaves.
+  approx_bytes: int
+
+  # String representation of sharding (if any).
+  sharding: str | None = None
+
+
+# -----------------------------------------------------------------------------
+# Safe Introspection Utilities
+# -----------------------------------------------------------------------------
+# These functions allow us to inspect objects without assuming structure.
+# They prevent crashes if something unexpected is encountered.
+# -----------------------------------------------------------------------------
+
+
+def _shape(x: Any) -> tuple[int, ...] | None:
+  """
+  Safely extract the .shape attribute if it exists.
+
+  Returns:
+    • tuple of dimensions if x has a shape
+    • None otherwise
+
+  This avoids raising AttributeError on non-array objects.
+  """
+  return tuple(getattr(x, "shape", ())) if hasattr(x, "shape") else None
+
+
+def _dtype_str(x: Any) -> str:
+  """
+  Safely extract the dtype as a string.
+
+  This is useful for:
+    • debugging mixed precision
+    • estimating memory usage
+    • verifying expected precision (float32 vs bfloat16)
+
+  Returns:
+    • dtype as string
+    • "unknown" if not available
+  """
+  dt = getattr(x, "dtype", None)
+  return str(dt) if dt is not None else "unknown"
+
+
+def _tree_cache_shapes(cache: Any) -> dict[str, tuple[int, ...]]:
+  """
+  Attempt to flatten the cache structure and extract shapes of all array leaves.
+
+  Why needed?
+    Transformer KV caches are typically nested PyTrees:
+        {
+          "layer_0": {"k": ..., "v": ...},
+          "layer_1": {"k": ..., "v": ...},
+          ...
+        }
+
+  This function:
+    • Traverses common nested dict structures
+    • Falls back to JAX PyTree flattening
+    • Returns mapping of "name" → shape
+
+  It is intentionally best-effort:
+    If structure is unfamiliar, it still tries to extract leaf shapes.
+  """
+
+  shapes: dict[str, tuple[int, ...]] = {}
+
+  # ---------------------------------------------------------------------------
+  # Fast path: common dict-of-dicts structure (most transformer caches)
+  # ---------------------------------------------------------------------------
+  if isinstance(cache, dict):
+    for k, v in cache.items():
+      # Direct tensor at first level
+      if hasattr(v, "shape"):
+        shapes[str(k)] = tuple(v.shape)
+      else:
+        # Nested dict (e.g. {"k": ..., "v": ...})
+        if isinstance(v, dict):
+          for kk, vv in v.items():
+            if hasattr(vv, "shape"):
+              shapes[f"{k}.{kk}"] = tuple(vv.shape)
+
+    # If we successfully extracted shapes, return early
+    if shapes:
+      return shapes
+
+  # ---------------------------------------------------------------------------
+  # Fallback: Generic JAX PyTree flattening
+  # ---------------------------------------------------------------------------
+  # If cache isn't a simple dict, we rely on JAX tree traversal.
+  try:
+    import jax
+    leaves, treedef = jax.tree_util.tree_flatten(cache)
+
+    for i, leaf in enumerate(leaves):
+      if hasattr(leaf, "shape"):
+        shapes[f"leaf_{i}"] = tuple(leaf.shape)
+
+  except Exception:
+    # If anything fails (e.g. JAX not available),
+    # we simply return whatever we gathered so far.
+    pass
+
+  return shapes
+
+
+def _approx_bytes_from_shapes(cache: Any) -> int:
+  """
+  Estimate total memory used by cache tensors.
+
+  Strategy:
+    1. Flatten cache into leaves (PyTree)
+    2. For each leaf:
+         memory ≈ number_of_elements × bytes_per_element
+    3. Sum across all leaves
+
+  Note:
+    This is approximate.
+    It does not account for:
+      • allocator overhead
+      • device memory fragmentation
+      • XLA buffer reuse
+  """
+  try:
+    import jax
+    leaves, _ = jax.tree_util.tree_flatten(cache)
+  except Exception:
+    leaves = []
+
+  total = 0
+
+  for leaf in leaves:
+    if hasattr(leaf, "size") and hasattr(leaf, "dtype"):
+      try:
+        total += int(leaf.size) * int(leaf.dtype.itemsize)
+      except Exception:
+        pass
+
+  return total
+
 
 @flax.struct.dataclass(kw_only=True)
 class SamplingState:
@@ -249,6 +435,122 @@ class Sampler:
         is_single_prompt=isinstance(prompt, str),
         return_state=return_state,
     )
+  # -----------------------------------------------------------------------------
+  # Sampler Extension: sample_with_cache_report
+  # -----------------------------------------------------------------------------
+  # This method mirrors `sample()` but adds optional cache visibility.
+  #
+  # Important design goals:
+  #   • Does NOT modify existing sample()
+  #   • Does NOT break unknown call sites
+  #   • Builds cache report BEFORE heavy generation compute
+  #   • Remains opt-in
+  # -----------------------------------------------------------------------------
+
+  def sample_with_cache_report(
+      self,
+      prompt: str | list[str],
+      *,
+      max_new_tokens: int | None = None,
+      rng=None,
+      sampling=None,
+      sharding=None,
+  ):
+    """
+    Runs sampling and returns:
+        (decoded_output, CacheReport)
+
+    This is intended for:
+      • debugging memory usage
+      • analyzing KV allocation size
+      • verifying sharding correctness
+      • understanding batch scaling
+
+    It does NOT modify the behavior of `sample()`.
+    """
+
+    # -------------------------------------------------------------------------
+    # 1) Normalize sampling configuration
+    # -------------------------------------------------------------------------
+    sampling = sampling or self.sampling
+    rng = _normalize_rng(rng)
+
+    # Tokenize prompt(s)
+    tokens = self._encode_prompts(prompt)
+
+    # Apply sharding constraint if provided (multi-device execution)
+    if sharding is not None:
+      tokens = kd.sharding.with_sharding_constraint(tokens, sharding)
+
+    # Normalize generation length
+    if max_new_tokens is None:
+      max_new_tokens = self.max_output_length
+    max_new_tokens = min(max_new_tokens, self.max_output_length)
+
+    # -------------------------------------------------------------------------
+    # 2) Initialize KV cache (this is what we want to inspect)
+    # -------------------------------------------------------------------------
+    cache = self.model.config.init_cache(
+        batch_size=len(tokens),
+        prefill_length=self.max_input_length,
+        generation_length=self.max_output_length,
+        dtype=self._dtype,
+    )
+
+    if sharding is not None:
+      cache = kd.sharding.with_sharding_constraint(cache, sharding)
+
+    # -------------------------------------------------------------------------
+    # 3) Build cache report BEFORE running generation
+    # -------------------------------------------------------------------------
+    # This allows inspection without additional compute overhead.
+    cache_shapes = _tree_cache_shapes(cache)
+    approx_bytes = _approx_bytes_from_shapes(cache)
+
+    report = CacheReport(
+        batch_size=len(tokens),
+        input_tokens_shape=tuple(tokens.shape),
+        max_input_length=self.max_input_length,
+        max_output_length=self.max_output_length,
+        dtype=_dtype_str(cache),
+        cache_type=type(cache).__name__,
+        cache_shapes=cache_shapes,
+        approx_bytes=approx_bytes,
+        sharding=str(sharding) if sharding is not None else None,
+    )
+
+    # -------------------------------------------------------------------------
+    # 4) Perform actual generation (same logic as sample())
+    # -------------------------------------------------------------------------
+    sampler_call = SamplerCall(
+        model=self.model,
+        end_tokens=(
+            self.tokenizer.special_tokens.EOS,
+            self.tokenizer.special_tokens.END_OF_TURN,
+        ),
+        forbidden_tokens=self._normalized_forbidden_tokens,
+        sampling=sampling,
+        max_output_length=self.max_output_length,
+        special_tokens=self.tokenizer.special_tokens,
+    )
+
+    state = sampler_call.sample(
+        params=self.params,
+        tokens=tokens,
+        cache=cache,
+        max_new_tokens=max_new_tokens,
+        rng=rng,
+    )
+
+    # Decode output tokens into text
+    out = self._decode_state(
+        state,
+        predicted_tokens=state.predicted_tokens,
+        is_single_prompt=isinstance(prompt, str),
+        return_state=False,
+    )
+
+    return out, report
 
   def _encode_prompts(
       self,
